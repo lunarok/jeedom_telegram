@@ -34,6 +34,15 @@ $parameters = array();
 if (isset($json["edited_message"])) {
 	$json["message"] = $json["edited_message"];
 }
+// un groupe est devenu un supergroupe : message envoyé dans l'ancien groupe puis dans le nouveau
+if (isset($json["message"]["migrate_to_chat_id"])) {
+	telegram::migrateChat($eqLogic, $json["message"]["chat"]["id"], $json["message"]["migrate_to_chat_id"]);
+	die();
+}
+if (isset($json["message"]["migrate_from_chat_id"])) {
+	telegram::migrateChat($eqLogic, $json["message"]["migrate_from_chat_id"], $json["message"]["chat"]["id"]);
+	die();
+}
 if ($json["message"]["chat"]["type"] == 'private') {
 	$username = isset($json["message"]["from"]["username"]) ? $json["message"]["from"]["username"] : $json["message"]["from"]["first_name"];
 } else if (($json["message"]["chat"]["type"] == 'supergroup')||($json["message"]["chat"]["type"] == 'group')) {
