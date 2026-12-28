@@ -34,6 +34,50 @@ class telegram extends eqLogic {
 		return $return;
 	}
 
+	/**
+	 * Protège un argument de ligne de commande.
+	 * escapeshellarg() n'est pas utilisé car, selon la locale du serveur, il supprime les caractères accentués.
+	 */
+	public static function shellArg($_value) {
+		return "'" . str_replace(array("\0", "'"), array('', "'\\''"), (string) $_value) . "'";
+	}
+
+	/**
+	 * Enlève les guillemets qui entourent une option saisie sous la forme option="valeur"
+	 */
+	public static function unquote($_value) {
+		$value = trim((string) $_value);
+		if (strlen($value) > 1 && ($value[0] == '"' || $value[0] == "'") && substr($value, -1) == $value[0]) {
+			$value = substr($value, 1, -1);
+		}
+		return $value;
+	}
+
+	/**
+	 * Découpe une liste d'options (curl_opts) comme le ferait un shell et protège chaque élément
+	 */
+	public static function shellArgs($_options) {
+		$return = array();
+		preg_match_all('/(?:[^\s"\']+|"[^"]*"|\'[^\']*\')+/', self::unquote($_options), $matches);
+		foreach ($matches[0] as $arg) {
+			$return[] = self::shellArg(preg_replace('/"([^"]*)"|\'([^\']*)\'/', '$1$2', $arg));
+		}
+		return implode(' ', $return);
+	}
+
+	/**
+	 * Nom sous lequel enregistrer un fichier reçu : sans chemin, et vide si le type n'est pas accepté
+	 */
+	public static function safeFileName($_name) {
+		$name = preg_replace('/[\x00-\x1f\x7f]/', '', (string) $_name);
+		$name = basename(str_replace('\\', '/', $name));
+		$name = trim($name, ". \t");
+		if (preg_match('/\.(php\d*|phtml|pht|phps|phar|shtml|cgi|htaccess)(\.|$)/i', $name)) {
+			return '';
+		}
+		return $name;
+	}
+
 	/*     * *********************Methode d'instance************************* */
 
 	public function postSave() {
@@ -138,7 +182,7 @@ class telegram extends eqLogic {
 		$url = network::getNetworkAccess('external') . '/plugins/telegram/core/api/jeeTelegram.php?apikey=' . jeedom::getApiKey('telegram') . '&id=' . $this->getId();
 		$token = trim($this->getConfiguration('bot_token'));
 		$request_http = new com_http('https://api.telegram.org/bot' . $token . '/setWebhook');
-		log::add('telegram', 'debug', $url);
+		log::add('telegram', 'debug', 'Enregistrement du webhook pour ' . $this->getHumanName());
 		$post = array(
 			'url' => $url,
 		);
@@ -146,6 +190,7 @@ class telegram extends eqLogic {
 		try {
 			$result = $request_http->exec(60, 1);
 		} catch (Exception $e) {
+			$result = str_replace($token, '***', $e->getMessage());
 		}
 		log::add('telegram', 'debug', $result);
 	}
@@ -171,7 +216,7 @@ class telegramCmd extends cmd {
 			}
 			$request_http->setPost($_data);
 			$request_http->setNoReportError(true);
-			log::add('telegram', 'debug', 'Call url ' . $_url . ' with option ' . print_r($_data, true));
+			log::add('telegram', 'debug', 'Call ' . basename($_url) . ' with option ' . print_r($_data, true));
 			$output = $request_http->exec(90);
 			log::add('telegram', 'debug', 'Result : ' . $output);
 			if (!is_json($output)) {
@@ -274,10 +319,11 @@ class telegramCmd extends cmd {
 
 		if (isset($options['tts'])) {
 			unset($data['tts']);
+			$options['tts'] = telegram::unquote($options['tts']);
 			if (is_file(realpath($options['tts']))) {
 				$data['voice'] = new CURLFile(realpath($options['tts']));
 			} else {
-				exec("pico2wave -l fr-FR -w /tmp/voice.wav \"" . $options['tts'] . "\"");
+				exec('pico2wave -l fr-FR -w /tmp/voice.wav -- ' . telegram::shellArg($options['tts']));
 				exec("opusenc --bitrate 64 /tmp/voice.wav /tmp/voice.ogg");
 				$data['voice'] = new CURLFile(realpath('/tmp/voice.ogg'));
 			}
@@ -292,11 +338,14 @@ class telegramCmd extends cmd {
 		
 		if (isset($options['url'])) {
 			unset($data['url']);
-			foreach(explode(',', $options['url']) as $file) {
+			foreach(explode(',', telegram::unquote($options['url'])) as $file) {
+				$file = trim($file);
 				$save = '/tmp/' . basename($file);
 				log::add('telegram', 'debug', 'URL save : ' . $save);
-				unlink($save);
-				$cmd = 'curl ' . $file . ' -o ' . $save;
+				if (file_exists($save)) {
+					unlink($save);
+				}
+				$cmd = 'curl -o ' . telegram::shellArg($save) . ' --url ' . telegram::shellArg($file);
 				shell_exec($cmd);
 				$_options['files'][] = $save;
 			}
@@ -305,8 +354,10 @@ class telegramCmd extends cmd {
 		if (isset($options['snapshot'])) {
 			unset($data['snapshot']);
 			$save = '/tmp/telegram_' . $this->getId() . '.png';
-			unlink($save);
-			$cmd = 'curl ' . (isset($options['curl_opts']) ? trim($options['curl_opts'], "\"") : '') . ' ' . $options['snapshot'] . ' -o ' . $save;
+			if (file_exists($save)) {
+				unlink($save);
+			}
+			$cmd = 'curl ' . (isset($options['curl_opts']) ? telegram::shellArgs($options['curl_opts']) : '') . ' -o ' . telegram::shellArg($save) . ' --url ' . telegram::shellArg(telegram::unquote($options['snapshot']));
 			shell_exec($cmd);
 			$_options['files'][] = $save;
 		}
@@ -314,8 +365,10 @@ class telegramCmd extends cmd {
 		if (isset($options['rtspSnapshot'])) {
 			unset($data['rtsp']);
 			$save = '/tmp/telegram_' . $this->getId() . '.png';
-			unlink($save);
-			$cmd = 'ffmpeg -rtsp_transport tcp -loglevel fatal -i "' . $options['rtspSnapshot'] . '" -f image2 -vf fps=fps=1 ' . $save;
+			if (file_exists($save)) {
+				unlink($save);
+			}
+			$cmd = 'ffmpeg -rtsp_transport tcp -loglevel fatal -i ' . telegram::shellArg(telegram::unquote($options['rtspSnapshot'])) . ' -f image2 -vf fps=fps=1 ' . $save;
 			shell_exec($cmd);
 			$_options['files'][] = $save;
 		}
@@ -323,8 +376,10 @@ class telegramCmd extends cmd {
 		if (isset($options['rtspVideo'])) {
 			unset($data['rtsp']);
 			$save = '/tmp/telegram_' . $this->getId() . '.mp4';
-			unlink($save);
-			$cmd = 'ffmpeg -rtsp_transport tcp -loglevel fatal -i "' . $options['rtspVideo'] . '" -c:v copy -bsf:a aac_adtstoasc -y -t 10 -movflags faststart ' . $save;
+			if (file_exists($save)) {
+				unlink($save);
+			}
+			$cmd = 'ffmpeg -rtsp_transport tcp -loglevel fatal -i ' . telegram::shellArg(telegram::unquote($options['rtspVideo'])) . ' -c:v copy -bsf:a aac_adtstoasc -y -t 10 -movflags faststart ' . $save;
 			shell_exec($cmd);
 			$_options['files'][] = $save;
 		}

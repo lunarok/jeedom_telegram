@@ -43,7 +43,8 @@ if ($json["message"]["chat"]["type"] == 'private') {
 	die();
 }
 log::add('telegram', 'debug', 'Recu message de ' . $username);
-if (isset($json["message"]["text"])) {
+$cmd_user = $eqLogic->getCmd('action', $json["message"]["chat"]["id"]);
+if (isset($json["message"]["text"]) && is_object($cmd_user)) {
 	foreach ($eqLogic->getCmd('action') as $cmd) {
 		if ($cmd->askResponse($json["message"]["text"])) {
 			echo json_encode(array('text' => ''));
@@ -53,7 +54,6 @@ if (isset($json["message"]["text"])) {
 	}
 }
 
-$cmd_user = $eqLogic->getCmd('action', $json["message"]["chat"]["id"]);
 if (is_object($cmd_user)) {
 	$parameters['reply_cmd'] = $cmd_user;
 	$user = user::byId($cmd_user->getConfiguration('user'));
@@ -64,6 +64,12 @@ if (is_object($cmd_user)) {
 $eqLogic->checkAndUpdateCmd('sender', trim($json["message"]["from"]["id"]));
 $eqLogic->checkAndUpdateCmd('chat', trim($json["message"]["chat"]["id"]));
 $interactAnswer = 0;
+$file_id = '';
+$reply = array('reply' => '');
+if (!isset($json["message"]["text"]) && !is_object($cmd_user)) {
+	log::add('telegram', 'debug', 'Contenu ignoré : expéditeur non déclaré');
+	die();
+}
 if (isset($json["message"]["text"])) {
 	$eqLogic->checkAndUpdateCmd('text', $json["message"]["text"]);
 	if (!is_object($cmd_user)) {
@@ -114,23 +120,22 @@ if (isset($json["message"]["text"])) {
 			$reply['reply'] = $eqLogic->getConfiguration('reply', 'Message recu');
 		}
 	}
-	$file_id = '';
 } else if (isset($json["message"]["document"])) {
 	$file_id = $json["message"]["document"]["file_id"];
-	$file_name = $json["message"]["document"]["file_name"];
+	$file_name = isset($json["message"]["document"]["file_name"]) ? $json["message"]["document"]["file_name"] : 'document';
 	$reply['reply'] = $eqLogic->getConfiguration('reply', 'Message recu') . ' (Document)';
 } else if (isset($json["message"]["photo"])) {
-	$file_id = $json["message"]["photo"]["file_id"];
-	$file_name = $username . '.png';
+	// Telegram envoie la photo en plusieurs tailles, la dernière est la plus grande
+	$photo = end($json["message"]["photo"]);
+	$file_id = $photo["file_id"];
+	$file_name = str_replace('/', '_', $username) . '.jpg';
 	$reply['reply'] = $eqLogic->getConfiguration('reply', 'Message recu') . ' (Photo)';
 } else if (isset($json["message"]["video"])) {
 	$file_id = $json["message"]["video"]["file_id"];
-	$file_name = $username . '.mp4';
+	$file_name = str_replace('/', '_', $username) . '.mp4';
 	$reply['reply'] = $eqLogic->getConfiguration('reply', 'Message recu') . ' (Vidéo)';
 } else if (isset($json["message"]["location"])) {
-	$file_id = '';
-	$cmd_user = $eqLogic->getCmd('action', $json["message"]["chat"]["id"]);
-	if (is_object($cmd_user)) {
+	if (class_exists('geotravCmd')) {
 		$geolocCmd = geotravCmd::byEqLogicIdAndLogicalId(str_replace('#', '', str_replace('eqLogic', '', $cmd_user->getConfiguration('cmdgeoloc', ''))), 'location:updateCoo');
 		$option = array('message' => $json["message"]["location"]["latitude"] . ',' . $json["message"]["location"]["longitude"]);
 		if (is_object($geolocCmd)) {
@@ -138,11 +143,14 @@ if (isset($json["message"]["text"])) {
 		}
 	}
 	$reply['reply'] = $eqLogic->getConfiguration('reply', 'Message recu') . ' (Localisation)';
+} else {
+	log::add('telegram', 'debug', 'Type de message non géré');
+	die();
+}
+if (isset($reply['file']) && !is_array($reply['file'])) {
+	$reply['file'] = ($reply['file'] == '') ? array() : array($reply['file']);
 }
 if (isset($reply['file']) && count($reply['file']) > 0) {
-	if (!is_array($reply['file'])) {
-		$reply['file'] = array($reply['file']);
-	}
 	$cmd_user->execCmd(array('files' => $reply['file'], 'message' => $reply['reply']));
 } else if (!$eqLogic->getConfiguration('noreply', 0) || $interactAnswer == 1) {
 	$answer = array(
@@ -163,13 +171,29 @@ if ($file_id != '' && $eqLogic->getConfiguration('savepath', '') != '') {
 	curl_setopt($ch, CURLOPT_POST, 1);
 	curl_setopt($ch, CURLOPT_POSTFIELDS, $post_fields);
 	$output = json_decode(curl_exec($ch), true);
+	if (!isset($output["result"]["file_path"])) {
+		log::add('telegram', 'error', __('Fichier non récupéré : ', __FILE__) . (isset($output["description"]) ? $output["description"] : __('pas de réponse de Telegram', __FILE__)));
+		die();
+	}
+	$file_name = telegram::safeFileName($file_name);
+	if ($file_name == '') {
+		log::add('telegram', 'warning', __('Fichier non enregistré : nom ou type de fichier non accepté', __FILE__));
+		die();
+	}
 	$local_file_path = $eqLogic->getConfiguration('savepath') . '/' . $file_name;
 	$file_url = "https://api.telegram.org/file/bot" . trim($eqLogic->getConfiguration('bot_token')) . "/" . $output["result"]["file_path"];
-	$in = fopen($file_url, "rb");
-	$out = fopen($local_file_path, "wb");
-	while ($chunk = fread($in, 8192)) {
-		fwrite($out, $chunk, 8192);
+	$in = @fopen($file_url, "rb");
+	if ($in === false) {
+		log::add('telegram', 'error', __('Téléchargement du fichier impossible', __FILE__));
+		die();
 	}
+	$out = @fopen($local_file_path, "wb");
+	if ($out === false) {
+		fclose($in);
+		log::add('telegram', 'error', __('Ecriture impossible : ', __FILE__) . $local_file_path);
+		die();
+	}
+	stream_copy_to_stream($in, $out);
 	fclose($in);
 	fclose($out);
 	$eqLogic->checkAndUpdateCmd('text', 'file:' . $local_file_path);
