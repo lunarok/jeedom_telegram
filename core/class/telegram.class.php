@@ -194,6 +194,23 @@ class telegram extends eqLogic {
 		}
 		log::add('telegram', 'debug', $result);
 	}
+
+	/**
+	 * Un groupe devenu supergroupe change d'identifiant : son contact garde son nom, ses réglages et sa place dans les scénarios
+	 */
+	public static function migrateChat($_eqLogic, $_oldId, $_newId) {
+		$cmd = $_eqLogic->getCmd('action', $_oldId);
+		if (!is_object($cmd)) {
+			return;
+		}
+		$cmd->setConfiguration('chatid', $_newId);
+		// si le supergroupe a déjà été déclaré à part, l'ancien contact continue simplement d'écrire au bon endroit
+		if (!is_object($_eqLogic->getCmd('action', $_newId))) {
+			$cmd->setLogicalId($_newId);
+		}
+		$cmd->save();
+		log::add('telegram', 'info', __('Groupe devenu supergroupe : ', __FILE__) . $_oldId . ' -> ' . $_newId);
+	}
 }
 
 class telegramCmd extends cmd {
@@ -207,22 +224,31 @@ class telegramCmd extends cmd {
 		}
 	}
 
+	private function callTelegram($_url, $_type, $_chatid, $_data) {
+		$_data['chat_id'] = $_chatid;
+		$request_http = new com_http($_url);
+		if ($_type == 'file') {
+			$request_http->setHeader(array("Content-Type:multipart/form-data"));
+		}
+		$request_http->setPost($_data);
+		$request_http->setNoReportError(true);
+		log::add('telegram', 'debug', 'Call ' . basename($_url) . ' with option ' . print_r($_data, true));
+		$output = $request_http->exec(90);
+		log::add('telegram', 'debug', 'Result : ' . $output);
+		return $output;
+	}
+
 	public function sendTelegram($_url, $_type, $_to, $_data) {
 		foreach ($_to as $chatid) {
-			$_data['chat_id'] = $chatid;
-			$request_http = new com_http($_url);
-			if ($_type == 'file') {
-				$request_http->setHeader(array("Content-Type:multipart/form-data"));
+			$output = $this->callTelegram($_url, $_type, $chatid, $_data);
+			$result = is_json($output) ? json_decode($output, true) : array('ok' => false);
+			// le groupe est devenu un supergroupe : Telegram donne son nouvel identifiant
+			if (!$result['ok'] && isset($result['parameters']['migrate_to_chat_id'])) {
+				$newChatid = $result['parameters']['migrate_to_chat_id'];
+				telegram::migrateChat($this->getEqLogic(), $chatid, $newChatid);
+				$output = $this->callTelegram($_url, $_type, $newChatid, $_data);
+				$result = is_json($output) ? json_decode($output, true) : array('ok' => false);
 			}
-			$request_http->setPost($_data);
-			$request_http->setNoReportError(true);
-			log::add('telegram', 'debug', 'Call ' . basename($_url) . ' with option ' . print_r($_data, true));
-			$output = $request_http->exec(90);
-			log::add('telegram', 'debug', 'Result : ' . $output);
-			if (!is_json($output)) {
-				throw new Exception(__('Erreur lors de l\'envoi telegram : ', __FILE__) . $output);
-			}
-			$result = json_decode($output, true);
 			if (!$result['ok']) {
 				throw new Exception(__('Erreur lors de l\'envoi telegram : ', __FILE__) . $output);
 			}
